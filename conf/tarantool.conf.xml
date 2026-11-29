@@ -290,6 +290,7 @@
     <param table="recovery" field="takeover" type="integer" isNull="false" value="0"/>
     <param table="recovery" field="switchs_uuid" type="varchar(36)" isNull="false" value="$${switchs_uuid}" in-line="true"/>
     <param table="recovery" field="source_switchs_uuid" type="varchar(36)" isNull="false" value="$${switchs_uuid}" in-line="true"/>
+    <param table="recovery" field="source_local_ip" type="varchar(64)" isNull="false" value="$${local_ip_v4}" in-line="true"/>
     <!-- Example with a native UUID column and a static literal:
     <param table="nat" field="node_id" type="uuid" isNull="false" value="0189a000-0000-7000-8000-000000000000"/>
     -->
