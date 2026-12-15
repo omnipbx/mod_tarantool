@@ -1,6 +1,6 @@
 /*
- * mod_tarantool for FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application
- * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
+ * FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application
+ * Copyright (C) 2005-2026, Anthony Minessale II <anthm@freeswitch.org>
  *
  * Version: MPL 2.0
  *
@@ -10,7 +10,7 @@
  * http://www.mozilla.org/MPL/
  *
  * Software distributed under the License is distributed on an "AS IS" basis,
- * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ * WITHOUT WARRANTY OF ANY KIND, either expressed or implied. See the License
  * for the specific language governing rights and limitations under the
  * License.
  *
@@ -22,6 +22,7 @@
  * the Initial Developer. All Rights Reserved.
  *
  * Contributor(s):
+ *
  * Filippov Anatoliy <error.email@mail.ru>
  *
  * mp_decode.h -- minimal MessagePack decoder/encoder (msgpack.org spec, no
@@ -32,7 +33,6 @@
  * All integer types are read in network byte order. Binary data returned by
  * the decoder is borrowed (points into the source buffer); callers must copy
  * it if they need it to outlive the buffer.
- *
  */
 
 #ifndef TNT_MP_DECODE_H
