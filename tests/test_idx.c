@@ -46,6 +46,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/* tnt_sql.c logs a WARNING when a batch exceeds TNT_SQL_MAX_STMTS; the stub
+ * switch.h routes switch_log_printf here. This test does not inspect logs. */
+void tnt_test_log_capture(int level, const char *line)
+{
+	(void)level;
+	(void)line;
+}
+
 #define IDX_NAME_MAX 64
 
 static int failures;

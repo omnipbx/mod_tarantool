@@ -17,7 +17,7 @@ FreeSWITCH itself.
 
 ---
 
-## Features (v1.0.20)
+## Features (v1.0.21)
 
 - **Core DB registration**: the full set of 10 `switch_database_interface_t`
   callbacks (`handle_new`/`destroy`, `exec_detailed`, `exec_string`,
@@ -69,14 +69,13 @@ FreeSWITCH itself.
 - **Batch queries**: SQL of the form `stmt1;stmt2;...` (typical for mod_sofia)
   is split by a correct splitter (string literals `''`, comments, parens) and
   executed sequentially.
-- **Batch transactionality**: DML batches are executed atomically via IPROTO
-  streams — separate `IPROTO_EXECUTE` packets sharing a non-zero
-  `IPROTO_STREAM_ID` (the server binds them to a single fiber, so the
-  `BEGIN; stmt1; …; COMMIT;` transaction becomes end-to-end; on a disconnect
-  the server rolls it back itself, on a timeout the module sends an explicit
-  `ROLLBACK` in the same stream). DDL batches stay outside the stream — DDL in
-  Tarantool is not transactional. Server requirement: Tarantool ≥2.11
-  (present in 3.x). See "Protocol features taken into account".
+- **Batch execution**: statements of a `stmt1;stmt2;…` batch are executed
+  sequentially on the pinned session. **Full batch transactionality via IPROTO
+  streams is NOT implemented yet** — each statement runs in its own server
+  transaction, so a mid-batch failure does not roll back the preceding
+  statements (the design is described in "Protocol features taken into
+  account"). The `commit`/`rollback` handle callbacks only drop the session
+  pin and report success; they do not undo anything.
 - **Multithreading**: one connection per (thread × callsite); every
   `handle_new` creates a deep copy of the profile+rules, so a config reload
   does not tear down active connections.

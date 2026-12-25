@@ -56,6 +56,8 @@ int64_t cb_now_ms(void)
 void cb_init(circuit_breaker_t *cb, cb_mode_t mode, int threshold,
 			 int64_t timeout_ms)
 {
+	pthread_condattr_t cattr;
+
 	memset(cb, 0, sizeof(*cb));
 	__atomic_store_n(&cb->state, CB_CLOSED, __ATOMIC_RELEASE);
 	__atomic_store_n(&cb->failure_count, 0, __ATOMIC_RELEASE);
@@ -69,7 +71,19 @@ void cb_init(circuit_breaker_t *cb, cb_mode_t mode, int threshold,
 					 __ATOMIC_RELEASE);
 	__atomic_store_n(&cb->is_probing, 0, __ATOMIC_RELEASE);
 	pthread_mutex_init(&cb->mutex, NULL);
-	pthread_cond_init(&cb->cond, NULL);
+	/* cb_wait_until_open() computes an ABSOLUTE deadline from
+	 * clock_gettime(CLOCK_MONOTONIC). A default condvar waits against
+	 * CLOCK_REALTIME, so that absolute time is interpreted on the wrong
+	 * clock - pthread_cond_timedwait returns immediately and the waiter
+	 * busy-spins for the whole window (observed ~100% CPU). Bind the
+	 * condvar to CLOCK_MONOTONIC to match the deadline. */
+	if (pthread_condattr_init(&cattr) == 0) {
+		pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+		pthread_cond_init(&cb->cond, &cattr);
+		pthread_condattr_destroy(&cattr);
+	} else {
+		pthread_cond_init(&cb->cond, NULL);
+	}
 }
 
 void cb_destroy(circuit_breaker_t *cb)

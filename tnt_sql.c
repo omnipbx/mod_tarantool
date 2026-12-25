@@ -397,6 +397,15 @@ stmt_done:
 		i = p;
 	}
 
+	/* cap reached with input left: statements past TNT_SQL_MAX_STMTS are
+		* dropped. Warn instead of silently truncating a core batch. */
+	if (n >= cap && i < len) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "mod_tarantool: batch has more than %d statements; "
+						  "the rest (%zu bytes) is dropped\n",
+						  cap, len - i);
+	}
+
 	return n;
 }
 

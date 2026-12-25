@@ -93,7 +93,7 @@ SWITCH_MODULE_DEFINITION(mod_tarantool, mod_tarantool_load, mod_tarantool_shutdo
 
 /* Module version, reported by the 'tarantool version' API command.
  * Bump on every feature release (X.Y.Z). */
-#define TNT_VERSION	"1.0.20"
+#define TNT_VERSION	"1.0.21"
 
 typedef struct tnt_maint_sql {
 	char profile[64];			/* <sql profile="..."> */
@@ -1902,7 +1902,7 @@ static tnt_session_t *pick_session(tnt_handle_t *h, int *idx)
 	* The caller holds s's connection lock. */
 static int tnt_try_prepared(tnt_handle_t *h, tnt_session_t *s, const char *tpl_tr,
 							const tnt_sql_val_t *vals, int nvals,
-							tnt_result_t *res, char **out)
+							tnt_result_t *res, char **out, int *transport)
 {
 	tnt_conn_t *cn = &s->conn;
 	uint64_t phsh = tnt_str_hash(tpl_tr);
@@ -1915,6 +1915,8 @@ static int tnt_try_prepared(tnt_handle_t *h, tnt_session_t *s, const char *tpl_t
 	const char *why_detail = NULL;
 
 	*out = NULL;
+	if (transport)
+		*transport = 0;
 	/* prepare_supported comes from the REAL server version in the greeting
 	 * (box.prepare appeared in 2.11); prepare_allowed is the per-host
 	 * config flag possibly overridden at runtime by 'tarantool prepare' */
@@ -1991,8 +1993,14 @@ static int tnt_try_prepared(tnt_handle_t *h, tnt_session_t *s, const char *tpl_t
 		why_detail = res->error;
 		tnt_conn_prep_drop(cn, phsh);
 	} else {
-		/* transport failure: the connection is dying, its stmt_ids too */
+		/* transport failure: the connection is dying, its stmt_ids too.
+		 * Flag it so the caller does NOT fall back to a plain execute for
+		 * a DML statement: the prepared EXECUTE may already have reached
+		 * the server, and a retry on a reconnected session would run the
+		 * INSERT/UPDATE/DELETE twice. */
 		why = "transport";
+		if (transport)
+			*transport = 1;
 		tnt_conn_prep_reset(cn);
 	}
 
@@ -2179,7 +2187,17 @@ static switch_status_t tnt_exec_statements(tnt_handle_t *h,
 					int cnoop = 0;
 					int clit = 0;
 
+					/* The template cache is SHARED across profiles, but the
+					 * translated/quoted SQL depends on the profile:
+					 * full_scan adds SEQSCAN before tcache_store, and the
+					 * version branch (2.x vs 3.x) changes some rewrites.
+					 * Mix profile name, full_scan and version into the key
+					 * so profile A can never reuse profile B's SQL. */
 					hsh = tnt_str_hash(tpl_in);
+					hsh ^= tnt_str_hash(h->profile_name) + 0x9e3779b97f4a7c15ULL +
+						   (hsh << 6) + (hsh >> 2);
+					hsh ^= (uint64_t)(h->profile.full_scan ? 1u : 0u);
+					hsh ^= (uint64_t)ver << 1;
 					switch_mutex_lock(glob->cache_mutex);
 					tpl = tnt_tcache_fetch(&glob->tcache, hsh, &cnoop, &clit);
 					if (tpl) {
@@ -2442,7 +2460,10 @@ static switch_status_t tnt_exec_statements(tnt_handle_t *h,
 			}
 
 			if (use_prep) {
-				rc = tnt_try_prepared(h, s, tpl_tr, vals, nvals, res, &fb);
+				int prep_transport = 0;
+
+				rc = tnt_try_prepared(h, s, tpl_tr, vals, nvals, res, &fb,
+									  &prep_transport);
 				free(tpl_tr);
 				tpl_tr = NULL;
 				free(vals);
@@ -2461,6 +2482,22 @@ static switch_status_t tnt_exec_statements(tnt_handle_t *h,
 				if (!fb) {
 					if (err && *err == NULL)
 						*err = strdup("mod_tarantool: out of memory rebuilding statement");
+					status = SWITCH_STATUS_FALSE;
+					goto stmt_done;
+				}
+				if (prep_transport &&
+					(stmts[i].type == TNT_STMT_INSERT ||
+					 stmts[i].type == TNT_STMT_UPDATE ||
+					 stmts[i].type == TNT_STMT_DELETE)) {
+					/* The prepared EXECUTE was sent but the reply was lost.
+					 * Re-running the DML on a reconnected session could apply
+					 * it twice - surface the transport error instead. */
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									  "mod_tarantool: DML not retried after transport failure "
+									  "(possible in-flight duplicate avoided)\n");
+					if (err && *err == NULL)
+						*err = strdup(res->error[0] ? res->error : "transport failure during prepared DML");
+					free(fb);
 					status = SWITCH_STATUS_FALSE;
 					goto stmt_done;
 				}
