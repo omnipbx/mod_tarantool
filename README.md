@@ -17,7 +17,7 @@ FreeSWITCH itself.
 
 ---
 
-## Features (v1.0.19)
+## Features (v1.0.20)
 
 - **Core DB registration**: the full set of 10 `switch_database_interface_t`
   callbacks (`handle_new`/`destroy`, `exec_detailed`, `exec_string`,
@@ -46,6 +46,15 @@ FreeSWITCH itself.
   up to 4 fields (`TNT_PK_FIELDS_MAX`); a field without `type` only
   participates in the PK clause — its column exists in the core DDL or comes
   from `<addField>`, and the module never generates a value for it.
+- **Connection robustness** (v1.0.20): a single `connect + greeting + auth`
+  budget bounded by `connect-timeout` (removes the multi-second stall on a
+  server that accepts TCP but stalls before/during the greeting); fixed a
+  lost `broadcast` in the circuit breaker (spurious timeouts);
+  `debug`/`rules_epoch`/`maint_wakeup` and the `n_queries` counter are
+  atomic; CLI `conns`/`prepare show`/`sqlstats show`/`cache show` no longer
+  hold global mutexes while formatting/emitting (snapshot under the lock,
+  output outside); retired rules and the circuit-breaker registry are
+  released on unload.
 - **`skip-index` exceptions** (v1.0.18): `<param name="skip-index-except"
   value="sd_uuid,..."/>` — with `skip-index="true"` the listed indexes are
   still created (idempotently); a listed `CREATE UNIQUE INDEX` is suppressed

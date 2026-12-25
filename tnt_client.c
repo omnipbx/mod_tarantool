@@ -171,6 +171,19 @@ SWITCH_DECLARE(void) tnt_cb_reset_all(void)
 	pthread_mutex_unlock(&g_cb_lock);
 }
 
+SWITCH_DECLARE(void) tnt_cb_shutdown(void)
+{
+	int i;
+
+	/* Module unload: destroy every breaker's mutex/cond and drop the
+	 * registry. Entries are re-created lazily on the next cb_get(). */
+	pthread_mutex_lock(&g_cb_lock);
+	for (i = 0; i < g_ncbs; i++)
+		cb_destroy(&g_cbs[i]);
+	g_ncbs = 0;
+	pthread_mutex_unlock(&g_cb_lock);
+}
+
 SWITCH_DECLARE(int) tnt_cb_show(char *buf, size_t buflen)
 {
 	size_t off = 0;
@@ -580,6 +593,18 @@ static int sock_connect_timeout(int fd, const struct sockaddr *sa, socklen_t sle
 		errno = (rc == 0) ? ETIMEDOUT : errno;
 		return -1;
 	}
+	/* some platforms report a failed connect only via revents; surface it
+	 * (SO_ERROR below would also catch it, but this avoids a needless
+	 * getsockopt path and is explicit) */
+	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+		int soerr = 0;
+		socklen_t l = sizeof(soerr);
+
+		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &l) < 0 || soerr == 0)
+			soerr = ECONNREFUSED;
+		errno = soerr;
+		return -1;
+	}
 	{
 		int soerr = 0;
 		socklen_t l = sizeof(soerr);
@@ -839,13 +864,22 @@ static int conn_auth(tnt_conn_t *c)
 SWITCH_DECLARE(int) tnt_conn_connect(tnt_conn_t *c, uint32_t connect_timeout_ms)
 {
 	int rc;
+	uint32_t ct = connect_timeout_ms ? connect_timeout_ms : 5000;
 
 	if (c->fd >= 0)
 		return 0;
-	rc = c->use_unix ? conn_unix_connect(c, connect_timeout_ms)
-					 : conn_tcp_connect(c, connect_timeout_ms);
+	rc = c->use_unix ? conn_unix_connect(c, ct)
+					 : conn_tcp_connect(c, ct);
 	if (rc < 0)
 		return -1;
+	/* The whole connect + greeting + auth budget must be bounded by
+	 * connect_timeout_ms. conn_tcp_connect/conn_unix_connect leave the
+	 * socket on rw_timeout_ms (query-timeout), so a server that accepts
+	 * TCP but stalls mid-greeting would block the caller for up to
+	 * sizeof(greeting) * rw_timeout_ms (~384 s with query-timeout=3000)
+	 * instead of the connect budget. Use the connect budget here and
+	 * switch to rw_timeout_ms only once the connection is established. */
+	set_sock_timeouts(c->fd, ct);
 	if (conn_read_greeting(c) < 0) {
 		tnt_conn_close(c);
 		return -1;
@@ -854,6 +888,7 @@ SWITCH_DECLARE(int) tnt_conn_connect(tnt_conn_t *c, uint32_t connect_timeout_ms)
 		tnt_conn_close(c);
 		return -1;
 	}
+	set_sock_timeouts(c->fd, c->rw_timeout_ms);
 	c->last_used_mono = mono_ms();
 	return 0;
 }

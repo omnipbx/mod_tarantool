@@ -160,6 +160,23 @@ int cb_wait_until_open(circuit_breaker_t *cb, int64_t max_wait_ms)
 		/* sleep on the cond; cb_finalize_probe() broadcasts on completion */
 		{
 			struct timespec ts;
+			int st2;
+			int64_t now2;
+
+			pthread_mutex_lock(&cb->mutex);
+			/* Re-check the predicate UNDER the mutex before sleeping:
+			 * cb_finalize_probe() broadcasts while holding cb->mutex, so
+			 * a state change cannot slip between the check above and the
+			 * wait. Without this a broadcast landing in that window is
+			 * lost and the caller sleeps a full wait_ms for nothing. */
+			st2 = __atomic_load_n(&cb->state, __ATOMIC_ACQUIRE);
+			now2 = cb_now_ms();
+			if (st2 == CB_CLOSED ||
+				(st2 == CB_OPEN &&
+				 now2 >= __atomic_load_n(&cb->open_until, __ATOMIC_ACQUIRE))) {
+				pthread_mutex_unlock(&cb->mutex);
+				continue;	/* re-evaluate in the outer loop */
+			}
 
 			clock_gettime(CLOCK_MONOTONIC, &ts);
 			ts.tv_sec += wait_ms / 1000;
@@ -168,7 +185,6 @@ int cb_wait_until_open(circuit_breaker_t *cb, int64_t max_wait_ms)
 				ts.tv_sec++;
 				ts.tv_nsec -= 1000000000;
 			}
-			pthread_mutex_lock(&cb->mutex);
 			pthread_cond_timedwait(&cb->cond, &cb->mutex, &ts);
 			pthread_mutex_unlock(&cb->mutex);
 		}

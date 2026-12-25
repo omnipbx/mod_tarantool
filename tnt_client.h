@@ -285,6 +285,8 @@ SWITCH_DECLARE(void) tnt_cb_configure(cb_mode_t mode, int threshold,
 									  int64_t timeout_ms);
 /* CLI reset: every breaker back to CLOSED, counters cleared. */
 SWITCH_DECLARE(void) tnt_cb_reset_all(void);
+/* Module unload: destroy every breaker (mutex/cond) and drop the registry. */
+SWITCH_DECLARE(void) tnt_cb_shutdown(void);
 /* Render the whole registry into buf (NUL-terminated). Returns bytes
  * written (may be truncated at buflen-1). */
 SWITCH_DECLARE(int) tnt_cb_show(char *buf, size_t buflen);

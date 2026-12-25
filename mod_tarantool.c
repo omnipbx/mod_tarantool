@@ -93,7 +93,7 @@ SWITCH_MODULE_DEFINITION(mod_tarantool, mod_tarantool_load, mod_tarantool_shutdo
 
 /* Module version, reported by the 'tarantool version' API command.
  * Bump on every feature release (X.Y.Z). */
-#define TNT_VERSION	"1.0.19"
+#define TNT_VERSION	"1.0.20"
 
 typedef struct tnt_maint_sql {
 	char profile[64];			/* <sql profile="..."> */
@@ -1441,7 +1441,7 @@ static switch_status_t config_load(void)
 	glob->ping_idle_ms = ng->ping_idle_ms;
 	glob->ping_timeout_ms = ng->ping_timeout_ms;
 	glob->reconnect_ms = ng->reconnect_ms;
-	glob->debug = ng->debug;
+	__atomic_store_n(&glob->debug, ng->debug, __ATOMIC_RELEASE);
 	glob->cache_cfg = ng->cache_cfg;
 	glob->cb_mode = ng->cb_mode;
 	glob->cb_failure_threshold = ng->cb_failure_threshold;
@@ -1463,7 +1463,7 @@ static switch_status_t config_load(void)
 	 * itself (tnt_handle_rules_refresh), so there is no O(N) walk with a
 	 * lock round-trip per handle on the reload path, and no registry limit
 	 * can make a connection miss the new rules. */
-	glob->rules_epoch++;
+	__atomic_add_fetch(&glob->rules_epoch, 1, __ATOMIC_RELEASE);
 	switch_mutex_unlock(glob->mutex);
 
 	/* circuit breaker: push the <settings> parameters into the shared
@@ -1482,7 +1482,7 @@ static switch_status_t config_load(void)
 
 	/* wake the <maintenance> thread so enable/interval/<sql> changes take
 	 * effect right away (the loop re-reads the snapshot on the next pass) */
-	maint_wakeup = 1;
+	__atomic_store_n(&maint_wakeup, 1, __ATOMIC_RELEASE);
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
 					  "mod_tarantool: loaded %d profile(s), %d pk, %d pkadd, %d field rules, "
@@ -1513,8 +1513,14 @@ static tnt_profile_cfg_t *find_profile_locked(const char *name)
 
 static int tnt_debug_active(const char *profile_name)
 {
-	if (!glob || !glob->debug)
+	/* glob->debug is flipped by 'tarantool debug on|off' under glob->mutex;
+	 * read it atomically (this runs on the hot SQL path). */
+	if (!glob || !__atomic_load_n(&glob->debug, __ATOMIC_RELAXED))
 		return 0;
+	/* debug_profile is a plain 64-byte string written under glob->mutex; a
+	 * concurrent write can tear it, which at worst selects the wrong log
+	 * filter - never taken under glob->mutex here to keep the hot path
+	 * lock-free. */
 	if (glob->debug_profile[0] && strcasecmp(glob->debug_profile, profile_name))
 		return 0;
 	return 1;
@@ -1626,7 +1632,7 @@ static switch_status_t tnt_handle_new(switch_cache_db_database_interface_options
 		return SWITCH_STATUS_FALSE;
 	}
 	*h->rules = glob->rules;
-	h->rules_epoch = glob->rules_epoch;
+	__atomic_store_n(&h->rules_epoch, glob->rules_epoch, __ATOMIC_RELAXED);
 	/* pick the UUID default per the active host's version branch */
 	tnt_rules_set_uuid_default(h->rules, &h->profile);
 	/* propagate timeouts */
@@ -1825,7 +1831,8 @@ static void tnt_handle_rules_refresh(tnt_handle_t *h)
 	int i;
 
 	switch_mutex_lock(glob->mutex);
-	if (h->rules_epoch != glob->rules_epoch) {
+	if (__atomic_load_n(&h->rules_epoch, __ATOMIC_RELAXED) !=
+		__atomic_load_n(&glob->rules_epoch, __ATOMIC_ACQUIRE)) {
 		tnt_rules_t *nr = (tnt_rules_t *)malloc(sizeof(*nr));
 
 		if (nr) {
@@ -1833,7 +1840,7 @@ static void tnt_handle_rules_refresh(tnt_handle_t *h)
 			tnt_rules_set_uuid_default(nr, &h->profile);
 			tnt_rules_snap_retire_locked(h->rules);
 			__atomic_store_n(&h->rules, nr, __ATOMIC_RELEASE);
-			h->rules_epoch = glob->rules_epoch;
+			__atomic_store_n(&h->rules_epoch, glob->rules_epoch, __ATOMIC_RELAXED);
 		}
 	}
 	switch_mutex_unlock(glob->mutex);
@@ -2048,7 +2055,9 @@ static switch_status_t tnt_exec_statements(tnt_handle_t *h,
 	 * snapshot swap happens under glob->mutex at most once per handle per
 	 * reload. The exec path reads the snapshot WITHOUT any lock, so
 	 * statements on different connections translate in parallel. */
-	if (glob && glob->rules_epoch != h->rules_epoch)
+	if (glob &&
+		__atomic_load_n(&glob->rules_epoch, __ATOMIC_ACQUIRE) !=
+			__atomic_load_n(&h->rules_epoch, __ATOMIC_RELAXED))
 		tnt_handle_rules_refresh(h);
 	rules = glob ? __atomic_load_n(&h->rules, __ATOMIC_ACQUIRE) : NULL;
 
@@ -2398,7 +2407,8 @@ static switch_status_t tnt_exec_statements(tnt_handle_t *h,
 			}
 		}
 
-		h->n_queries++;
+		/* pool-size>1: several threads share the handle counter */
+		__atomic_fetch_add(&h->n_queries, 1, __ATOMIC_RELAXED);
 		if (tnt_debug_active(h->profile_name))
 			tnt_debug_log(h->profile_name, "out", h->caller_file, h->caller_func, h->caller_line,
 						  tpl_tr ? tpl_tr : out);
@@ -2979,9 +2989,23 @@ SWITCH_STANDARD_API(api_tarantool)
 				stream->write_function(stream, "sqlstats: out of memory\n");
 				return SWITCH_STATUS_SUCCESS;
 			}
-			switch_mutex_lock(glob->stats_mutex);
-			tnt_stats_show(&glob->stats, topn, only, buf, 65536);
-			switch_mutex_unlock(glob->stats_mutex);
+			/* snapshot under the lock, format/sort OUTSIDE it (the hot path
+			 * takes stats_mutex per statement) */
+			{
+				tnt_stats_t *snap = (tnt_stats_t *)malloc(sizeof(*snap));
+
+				if (snap) {
+					switch_mutex_lock(glob->stats_mutex);
+					*snap = glob->stats;
+					switch_mutex_unlock(glob->stats_mutex);
+					tnt_stats_show(snap, topn, only, buf, 65536);
+					free(snap);
+				} else {
+					switch_mutex_lock(glob->stats_mutex);
+					tnt_stats_show(&glob->stats, topn, only, buf, 65536);
+					switch_mutex_unlock(glob->stats_mutex);
+				}
+			}
 			stream->write_function(stream, "%s", buf);
 			free(buf);
 		} else if (!strcasecmp(what, "on") || !strcasecmp(what, "off")) {
@@ -3069,9 +3093,24 @@ SWITCH_STANDARD_API(api_tarantool)
 				stream->write_function(stream, "cache: out of memory\n");
 				return SWITCH_STATUS_SUCCESS;
 			}
-			switch_mutex_lock(glob->cache_mutex);
-			tnt_tcache_show(&glob->tcache, topn, full, buf, 65536);
-			switch_mutex_unlock(glob->cache_mutex);
+			/* take a snapshot under the lock, format/sort OUTSIDE it: the
+			 * hot path takes cache_mutex on every statement, so holding it
+			 * through the 64 KB formatting would stall all worker threads */
+			{
+				tnt_tcache_t *snap = (tnt_tcache_t *)malloc(sizeof(*snap));
+
+				if (snap) {
+					switch_mutex_lock(glob->cache_mutex);
+					*snap = glob->tcache;
+					switch_mutex_unlock(glob->cache_mutex);
+					tnt_tcache_show(snap, topn, full, buf, 65536);
+					free(snap);
+				} else {
+					switch_mutex_lock(glob->cache_mutex);
+					tnt_tcache_show(&glob->tcache, topn, full, buf, 65536);
+					switch_mutex_unlock(glob->cache_mutex);
+				}
+			}
 			stream->write_function(stream, "%s", buf);
 			free(buf);
 		} else if (!strcasecmp(what, "on") || !strcasecmp(what, "off")) {
@@ -3135,7 +3174,7 @@ SWITCH_STANDARD_API(api_tarantool)
 					i, glob->maint_sql[i].profile, glob->maint_sql[i].sql);
 			switch_mutex_unlock(glob->mutex);
 		} else if (!strcasecmp(what, "restart")) {
-			maint_wakeup = 1;
+			__atomic_store_n(&maint_wakeup, 1, __ATOMIC_RELEASE);
 			/* respawn the thread if it died or was never started */
 			if (!maint_thread) {
 				maint_thread_running = 1;
@@ -3167,31 +3206,47 @@ SWITCH_STANDARD_API(api_tarantool)
 			switch_mutex_unlock(glob->mutex);
 
 			/* live connections (config + runtime overrides), one line per
-			 * pool connection */
-			switch_mutex_lock(glob->mutex);
-			for (k = 0; k < glob->nhandles; k++) {
-				tnt_handle_t *hh = glob->handles[k];
-				int si;
+			 * pool connection. Format into a heap buffer while holding the
+			 * locks, emit AFTER unlocking: write_function() may block on a
+			 * slow CLI client and must not stall handle_new/reload. */
+			{
+				char *obuf = (char *)malloc(65536);
+				size_t oo = 0;
 
-				if (!hh)
-					continue;
-				for (si = 0; si < hh->pool_size; si++) {
-					tnt_session_t *ss = &hh->sessions[si];
-
-					if (hh->conn_locks[si])
-						switch_mutex_lock(hh->conn_locks[si]);
-					stream->write_function(stream, "conn '%s'[%d/%d]: prepare %s, server %d.%d, %s\n",
-										   hh->profile_name, si, hh->pool_size,
-										   ss->conn.prepare_allowed ? "allowed" : "off",
-										   ss->conn.server_major,
-										   ss->conn.server_minor,
-										   ss->conn.prepare_supported ?
-											   "PREPARE ok" : "PREPARE unsupported (<2.11)");
-					if (hh->conn_locks[si])
-						switch_mutex_unlock(hh->conn_locks[si]);
+				if (!obuf) {
+					stream->write_function(stream, "prepare: out of memory\n");
+					return SWITCH_STATUS_SUCCESS;
 				}
+				switch_mutex_lock(glob->mutex);
+				for (k = 0; k < glob->nhandles && oo + 256 < 65536; k++) {
+					tnt_handle_t *hh = glob->handles[k];
+					int si;
+
+					if (!hh)
+						continue;
+					for (si = 0; si < hh->pool_size && oo + 256 < 65536; si++) {
+						tnt_session_t *ss = &hh->sessions[si];
+						int allowed, maj, min, sup;
+
+						if (hh->conn_locks[si])
+							switch_mutex_lock(hh->conn_locks[si]);
+						allowed = ss->conn.prepare_allowed;
+						maj = ss->conn.server_major;
+						min = ss->conn.server_minor;
+						sup = ss->conn.prepare_supported;
+						if (hh->conn_locks[si])
+							switch_mutex_unlock(hh->conn_locks[si]);
+						oo += (size_t)snprintf(obuf + oo, 65536 - oo,
+											   "conn '%s'[%d/%d]: prepare %s, server %d.%d, %s\n",
+											   hh->profile_name, si, hh->pool_size,
+											   allowed ? "allowed" : "off", maj, min,
+											   sup ? "PREPARE ok" : "PREPARE unsupported (<2.11)");
+					}
+				}
+				switch_mutex_unlock(glob->mutex);
+				stream->write_function(stream, "%s", obuf);
+				free(obuf);
 			}
-			switch_mutex_unlock(glob->mutex);
 
 			switch_mutex_lock(glob->cache_mutex);
 			{
@@ -3254,7 +3309,7 @@ SWITCH_STANDARD_API(api_tarantool)
 			goto out;
 		}
 		switch_mutex_lock(glob->mutex);
-		glob->debug = !strcasecmp(what, "on") ? 1 : 0;
+		__atomic_store_n(&glob->debug, !strcasecmp(what, "on") ? 1 : 0, __ATOMIC_RELEASE);
 		if (pname)
 			snprintf(glob->debug_profile, sizeof(glob->debug_profile), "%s", pname);
 		else
@@ -3269,7 +3324,13 @@ SWITCH_STANDARD_API(api_tarantool)
 	} else if (!strcasecmp(sub, "conns")) {
 		const char *pname = argc > 1 ? argv[1] : NULL;
 		int i, shown = 0, up = 0;
+		char *obuf = (char *)malloc(65536);
+		size_t oo = 0;
 
+		if (!obuf) {
+			stream->write_function(stream, "conns: out of memory\n");
+			return SWITCH_STATUS_SUCCESS;
+		}
 		switch_mutex_lock(glob->mutex);
 		for (i = 0; i < glob->nhandles; i++) {
 			tnt_handle_t *h = glob->handles[i];
@@ -3283,29 +3344,42 @@ SWITCH_STANDARD_API(api_tarantool)
 				tnt_session_t *s = &h->sessions[si];
 				const tnt_host_cfg_t *ch;
 				int64_t idle_ms, now_ms;
+				int cur, fd;
+				char agebuf[32];
+				int64_t age_s;
 
-				ch = &h->profile.hosts[s->cur >= 0 && s->cur < h->profile.nhosts ? s->cur : 0];
+				/* Snapshot the mutable session fields under its own lock: a
+				 * concurrent reconnect rewrites s->cur/s->conn under
+				 * conn_locks[si], so reading them under glob->mutex alone is
+				 * a data race (glob->mutex does not order against it). The
+				 * output is produced AFTER the unlock. */
+				if (h->conn_locks[si])
+					switch_mutex_lock(h->conn_locks[si]);
+				cur = s->cur;
+				fd = s->conn.fd;
 				now_ms = switch_micro_time_now() / 1000;
 				/* keep the same clock as conn.last_used_mono (CLOCK_MONOTONIC);
 				 * wall-clock now_ms is used only for the epoch-based age below */
 				idle_ms = tnt_mono_ms() - s->conn.last_used_mono;
+				if (h->conn_locks[si])
+					switch_mutex_unlock(h->conn_locks[si]);
 				if (idle_ms < 0)
 					idle_ms = 0;
 
-				stream->write_function(stream,
-									   "[%d] profile=%s conn=%d/%d fd=%d %s%s%s:%u v%s cur=%d queries=%" PRIu64 "%s\n",
-									   shown, h->profile_name, si, h->pool_size, s->conn.fd,
-									   ch->use_unix ? "unix:" : "", ch->addr,
-									   ch->use_unix ? "" : ":", ch->port,
-									   ch->version[0] ? ch->version : "?",
-									   s->cur, h->n_queries,
-									   (h->tx_pinned && h->tx_idx == si) ? " [tx]" : "");
-				{
-					char agebuf[32];
-					int64_t age_s = h->created_mono ? (now_ms - h->created_mono) / 1000 : 0;
+				ch = &h->profile.hosts[cur >= 0 && cur < h->profile.nhosts ? cur : 0];
+				age_s = h->created_mono ? (now_ms - h->created_mono) / 1000 : 0;
 
+				if (oo + 512 < 65536) {
+					oo += (size_t)snprintf(obuf + oo, 65536 - oo,
+										   "[%d] profile=%s conn=%d/%d fd=%d %s%s%s:%u v%s cur=%d queries=%" PRIu64 "%s\n",
+										   shown, h->profile_name, si, h->pool_size, fd,
+										   ch->use_unix ? "unix:" : "", ch->addr,
+										   ch->use_unix ? "" : ":", ch->port,
+										   ch->version[0] ? ch->version : "?",
+										   cur, __atomic_load_n(&h->n_queries, __ATOMIC_RELAXED),
+										   (h->tx_pinned && h->tx_idx == si) ? " [tx]" : "");
 					tnt_fmt_age(age_s, agebuf, sizeof(agebuf));
-					stream->write_function(stream,
+					oo += (size_t)snprintf(obuf + oo, 65536 - oo,
 										   "    caller=%s:%d %s idle=%" PRId64 "ms auto_commit=%s last_affected=%d age=%s\n",
 										   h->caller_file[0] ? h->caller_file : "?",
 										   h->caller_line,
@@ -3315,7 +3389,7 @@ SWITCH_STANDARD_API(api_tarantool)
 										   h->affected_rows,
 										   agebuf);
 				}
-				if (s->conn.fd >= 0)
+				if (fd >= 0)
 					up++;
 				shown++;
 			}
@@ -3323,10 +3397,12 @@ SWITCH_STANDARD_API(api_tarantool)
 		switch_mutex_unlock(glob->mutex);
 
 		if (!shown)
-			stream->write_function(stream, "no active connections%s%s\n",
+			oo += (size_t)snprintf(obuf + oo, 65536 - oo, "no active connections%s%s\n",
 								   pname ? " for profile '" : "", pname ? pname : "");
 		else
-			stream->write_function(stream, "%d connection(s), %d up\n", shown, up);
+			oo += (size_t)snprintf(obuf + oo, 65536 - oo, "%d connection(s), %d up\n", shown, up);
+		stream->write_function(stream, "%s", obuf);
+		free(obuf);
 	} else if (!strcasecmp(sub, "ping")) {
 		const char *pname = argc > 1 ? argv[1] : "local";
 		tnt_profile_cfg_t prof;
@@ -3725,6 +3801,9 @@ static void tnt_maint_execute_sql(tnt_session_t *s, const tnt_rules_t *rules,
 		tnt_result_t res;
 		int rc, noop = 0;
 
+		/* unload/stop: do not start another network round-trip */
+		if (!maint_thread_running)
+			break;
 		if (tnt_debug_active(profile))
 			tnt_debug_log(profile, "maintenance:in", __FILE__, __func__, __LINE__, stmts[i].sql);
 		tr = tnt_rules_translate(rules, &stmts[i], 3, &ctx, &noop);
@@ -3804,6 +3883,9 @@ static void tnt_maint_iteration(void)
 		tnt_session_t s;
 		int found = 0, seen = 0;
 
+		/* unload/stop: abort the remaining profiles */
+		if (!maint_thread_running)
+			break;
 		/* already processed in this round? */
 		for (j = 0; j < i; j++) {
 			if (!strcasecmp(snap[j].profile, snap[i].profile)) {
@@ -3838,6 +3920,8 @@ static void tnt_maint_iteration(void)
 		for (j = i; j < n; j++) {
 			char expanded[TNT_MAINT_SQL_LEN + 32];
 
+			if (!maint_thread_running)
+				break;
 			if (strcasecmp(snap[j].profile, snap[i].profile))
 				continue;
 			{
@@ -3890,8 +3974,7 @@ static void *SWITCH_THREAD_FUNC tnt_maint_run(switch_thread_t *thread, void *obj
 			while (ms > 0 && maint_thread_running) {
 				switch_sleep(250000);	/* microseconds */
 				ms -= 250;
-				if (maint_wakeup) {
-					maint_wakeup = 0;
+				if (__atomic_exchange_n(&maint_wakeup, 0, __ATOMIC_ACQ_REL)) {
 					ms = 0;
 				}
 			}
@@ -4033,6 +4116,8 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_tarantool_shutdown)
 	}
 
 	if (glob) {
+		int ri;
+
 		if (glob->cache_mutex) {
 			switch_mutex_lock(glob->cache_mutex);
 			tnt_tcache_invalidate(&glob->tcache);
@@ -4041,9 +4126,16 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_tarantool_shutdown)
 		}
 		if (glob->stats_mutex)
 			switch_mutex_destroy(glob->stats_mutex);
+		/* release retired rules snapshots (no handle can reference them
+		 * after the maintenance thread stopped and the core DB is gone) */
+		for (ri = 0; ri < glob->nrules_retired; ri++)
+			free(glob->rules_retired[ri].rules);
+		glob->nrules_retired = 0;
 		switch_mutex_destroy(glob->mutex);
 		free(glob);
 		glob = NULL;
 	}
+	/* destroy the shared circuit-breaker registry (mutex/cond) */
+	tnt_cb_shutdown();
 	return SWITCH_STATUS_UNLOAD;
 }
